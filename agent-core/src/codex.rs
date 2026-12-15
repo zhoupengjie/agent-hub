@@ -137,22 +137,74 @@ pub fn command_failed(rollout: &str, id: &str) -> bool {
 // The hook does not say (its permission_mode is "default" either way); the
 // session's rollout does, in the settings Codex writes as each turn the
 // person begins starts, before any of its steps (turn_context): the latest is
-// this turn's. Its last MiB read, all of it where that has none (a turn that
-// printed much). Undocumented, as Codex writes it now (CLI 0.162): not when
+// this turn's. Search backwards in bounded blocks, even after a long turn.
+// Undocumented, as Codex writes it now (CLI 0.162): not when
 // it reads otherwise, nor with no rollout.
 pub fn auto_reviewed(rollout: &str) -> bool {
-    let latest = |lines: &str| {
-        lines
-            .lines()
-            .rev()
-            .filter(|line| line.contains("\"turn_context\""))
-            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-            .find(|entry| s(entry, "type") == "turn_context")
-            .map(|entry| s(&entry["payload"], "approvals_reviewer").to_string())
-    };
-    let Some(end) = tail(rollout, ROLLOUT_TAIL) else { return false };
-    let reviewer = latest(&end).or_else(|| tail(rollout, u64::MAX).and_then(|all| latest(&all)));
-    matches!(reviewer.as_deref(), Some("auto_review" | "guardian_subagent"))
+    std::fs::File::open(rollout)
+        .and_then(|mut file| scan_reviewer(&mut file))
+        .unwrap_or(false)
+}
+
+fn scan_reviewer(file: &mut (impl std::io::Read + std::io::Seek)) -> std::io::Result<bool> {
+    use std::io::{BufReader, Read, SeekFrom};
+
+    // Deserialize just these fields. In particular, never collect a whole
+    // multi-block message, image or tool result in memory.
+    #[derive(serde::Deserialize)]
+    struct Entry {
+        r#type: String,
+        payload: Option<Settings>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Settings {
+        approvals_reviewer: Option<String>,
+    }
+
+    let mut block_end = file.seek(SeekFrom::End(0))?;
+    let mut line_end = block_end;
+    let mut block = vec![0; ROLLOUT_TAIL as usize];
+    let mut candidate = false;
+    while block_end > 0 {
+        let start = block_end.saturating_sub(ROLLOUT_TAIL);
+        let bytes = &mut block[..(block_end - start) as usize];
+        file.seek(SeekFrom::Start(start))?;
+        file.read_exact(bytes)?;
+        let mut offset = block_end;
+        for part in bytes.rsplit(|&byte| byte == b'\n') {
+            offset -= part.len() as u64;
+            // If the marker crosses a block boundary, one half still
+            // occurs intact. Validate the full record before using it.
+            let text = String::from_utf8_lossy(part);
+            candidate |= text.contains("\"turn_") || text.contains("context\"");
+            if offset == start && start != 0 {
+                break;
+            }
+            if candidate {
+                let entry = if line_end <= block_end {
+                    serde_json::from_slice::<Entry>(part)
+                } else {
+                    file.seek(SeekFrom::Start(offset))?;
+                    let record = file.by_ref().take(line_end - offset);
+                    serde_json::from_reader(BufReader::new(record))
+                };
+                if let Ok(entry) = entry {
+                    if entry.r#type == "turn_context" {
+                        let reviewer = entry.payload.and_then(|settings| settings.approvals_reviewer);
+                        return Ok(matches!(reviewer.as_deref(), Some("auto_review" | "guardian_subagent")));
+                    }
+                }
+            }
+            candidate = false;
+            if offset == 0 {
+                break;
+            }
+            offset -= 1;
+            line_end = offset;
+        }
+        block_end = start;
+    }
+    Ok(false)
 }
 
 // A Codex hook event as a session's doing, or None for one that changes nothing.
@@ -210,6 +262,22 @@ mod tests {
     use super::*;
     use crate::registry::{SessionRegistry, Status};
     use serde_json::json;
+
+    #[test]
+    fn review_across_blocks_uses_the_latest_context() {
+        let auto = r#"{"type":"turn_context","payload":{"approvals_reviewer":"auto_review"}}"#;
+        let user = r#"{"type":"turn_context","payload":{"approvals_reviewer":"user"}}"#;
+        let scan = |data: String| scan_reviewer(&mut std::io::Cursor::new(data)).unwrap();
+        let block = ROLLOUT_TAIL as usize;
+        for boundary in [0, 1, 12, 16, auto.len() - 1, auto.len(), auto.len() + 1] {
+            let padding = "x".repeat(block + boundary - auto.len() - 1);
+            assert!(scan(format!("{user}\n{auto}\n{padding}")));
+        }
+        let large = "界".repeat(block);
+        assert!(scan(format!("{auto}\r\n{large}\n{{\"type\":\"turn_context\"")));
+        assert!(!scan(format!("{auto}\n{user}\n{large}")));
+        assert!(scan(format!(r#"{{"type":"turn_context","payload":{{"other":"{large}","approvals_reviewer":"auto_review"}}}}"#)));
+    }
 
     #[test]
     fn the_files_a_patch_touches() {
